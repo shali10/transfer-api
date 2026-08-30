@@ -135,7 +135,11 @@ async function openAIDirectCapability(request, env, body, route) {
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: result.text },
+        message: {
+          role: "assistant",
+          content: result.text,
+          ...(result.reasoningText ? { reasoning_content: result.reasoningText } : {}),
+        },
         logprobs: null,
         finish_reason: result.finishReason || "stop",
       },
@@ -166,7 +170,11 @@ async function openAIChatCompletions(request, env, body) {
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: result.text },
+        message: {
+          role: "assistant",
+          content: result.text,
+          ...(result.reasoningText ? { reasoning_content: result.reasoningText } : {}),
+        },
         logprobs: null,
         finish_reason: result.finishReason || "stop",
       },
@@ -489,16 +497,20 @@ async function collectUnlimitedText(request, env, path, payload) {
   const response = await callUnlimitedStream(request, env, path, payload);
   const events = await readUnlimitedEvents(response);
   let text = "";
+  let reasoningText = "";
   let finishReason = "stop";
   const annotations = [];
 
   for (const event of events) {
+    if (typeof event.reasoning === "string") reasoningText += event.reasoning;
+    else if (typeof event.thinking === "string") reasoningText += event.thinking;
+    else if (typeof event.reasoning_content === "string") reasoningText += event.reasoning_content;
     if (typeof event.delta === "string") text += event.delta;
     if (event.results) annotations.push(event.results);
     if (event.finish && event.reason) finishReason = event.reason;
   }
 
-  return { text, finishReason, annotations, rawEvents: events };
+  return { text, reasoningText, finishReason, annotations, rawEvents: events };
 }
 
 async function getModelCatalog(request, env) {
@@ -530,6 +542,15 @@ function streamOpenAIChat(upstream, meta) {
         created: meta.created,
         model: meta.model,
         choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+      });
+    },
+    reasoning(controller, text) {
+      writeSse(controller, {
+        id: meta.id,
+        object: "chat.completion.chunk",
+        created: meta.created,
+        model: meta.model,
+        choices: [{ index: 0, delta: { reasoning_content: text }, finish_reason: null }],
       });
     },
     delta(controller, text) {
@@ -621,6 +642,10 @@ function streamOpenAIResponses(upstream, meta) {
 }
 
 function streamAnthropicMessages(upstream, meta) {
+  let hasThinkingBlock = false;
+  let blockIndex = 0;
+  let textBlockStarted = false;
+
   return streamUnlimitedEvents(upstream, {
     start(controller) {
       writeSseEvent(controller, "message_start", {
@@ -636,21 +661,45 @@ function streamAnthropicMessages(upstream, meta) {
           usage: { input_tokens: 0, output_tokens: 0 },
         },
       });
-      writeSseEvent(controller, "content_block_start", {
-        type: "content_block_start",
-        index: 0,
-        content_block: { type: "text", text: "" },
+    },
+    reasoning(controller, text) {
+      if (!hasThinkingBlock) {
+        hasThinkingBlock = true;
+        writeSseEvent(controller, "content_block_start", {
+          type: "content_block_start",
+          index: blockIndex,
+          content_block: { type: "thinking", thinking: "" },
+        });
+      }
+      writeSseEvent(controller, "content_block_delta", {
+        type: "content_block_delta",
+        index: blockIndex,
+        delta: { type: "thinking_delta", thinking: text },
       });
     },
     delta(controller, text) {
+      if (hasThinkingBlock && !textBlockStarted) {
+        writeSseEvent(controller, "content_block_stop", { type: "content_block_stop", index: blockIndex });
+        blockIndex++;
+      }
+      if (!textBlockStarted) {
+        textBlockStarted = true;
+        writeSseEvent(controller, "content_block_start", {
+          type: "content_block_start",
+          index: blockIndex,
+          content_block: { type: "text", text: "" },
+        });
+      }
       writeSseEvent(controller, "content_block_delta", {
         type: "content_block_delta",
-        index: 0,
+        index: blockIndex,
         delta: { type: "text_delta", text },
       });
     },
     finish(controller, reason) {
-      writeSseEvent(controller, "content_block_stop", { type: "content_block_stop", index: 0 });
+      if (hasThinkingBlock || textBlockStarted) {
+        writeSseEvent(controller, "content_block_stop", { type: "content_block_stop", index: blockIndex });
+      }
       writeSseEvent(controller, "message_delta", {
         type: "message_delta",
         delta: { stop_reason: anthropicStopReason(reason), stop_sequence: null },
@@ -685,6 +734,14 @@ function streamUnlimitedEvents(upstream, handlers) {
             if (!line.startsWith("data:")) continue;
             const parsed = parseSseJson(line.slice(5).trim());
             if (!parsed) continue;
+
+            if (typeof parsed.reasoning === "string" && parsed.reasoning.length) {
+              handlers.reasoning && handlers.reasoning(controller, parsed.reasoning, parsed);
+            } else if (typeof parsed.thinking === "string" && parsed.thinking.length) {
+              handlers.reasoning && handlers.reasoning(controller, parsed.thinking, parsed);
+            } else if (typeof parsed.reasoning_content === "string" && parsed.reasoning_content.length) {
+              handlers.reasoning && handlers.reasoning(controller, parsed.reasoning_content, parsed);
+            }
 
             if (typeof parsed.delta === "string" && parsed.delta.length) {
               handlers.delta && handlers.delta(controller, parsed.delta, parsed);
